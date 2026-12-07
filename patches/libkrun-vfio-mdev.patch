@@ -1,0 +1,1930 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c9759a8..5095795 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -938,7 +938,9 @@ dependencies = [
+  "nix 0.30.1",
+  "serde",
+  "serde_json",
++ "sha2",
+  "tdx",
++ "tempfile",
+  "vm-memory",
+  "vmm-sys-util 0.14.0",
+  "windows-sys 0.61.2",
+diff --git a/include/libkrun.h b/include/libkrun.h
+index a3ee867..a7c0d45 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -1628,6 +1628,20 @@ const char *krun_get_last_error(void);
+ int32_t krun_get_guest_ram(uint32_t ctx_id, uint64_t *regions, uint32_t max_regions,
+                            uint64_t *count);
+ 
++/**
++ * Attaches a VFIO-mdev mediated PCI device (such as an open-iov vGPU mdev) to the microVM.
++ * Supported on Linux x86_64 only; returns -ENOSYS on other platforms.
++ *
++ * Arguments:
++ *  "ctx_id"     - the configuration context ID.
++ *  "sysfs_path" - null-terminated path to the mdev device in sysfs
++ *                 (e.g. "/sys/bus/mdev/devices/<uuid>").
++ *
++ * Returns:
++ *  Zero on success or a negative error number on failure.
++ */
++int32_t krun_add_vfio_mdev(uint32_t ctx_id, const char *sysfs_path);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/devices/src/lib.rs b/src/devices/src/lib.rs
+index 5df65dc..808ffbe 100644
+--- a/src/devices/src/lib.rs
++++ b/src/devices/src/lib.rs
+@@ -17,6 +17,7 @@ mod bus;
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ pub mod fdt;
+ pub mod legacy;
++pub mod vfio_pci;
+ pub mod virtio;
+ 
+ pub use self::bus::{Bus, BusDevice, Error as BusError};
+diff --git a/src/devices/src/vfio_pci.rs b/src/devices/src/vfio_pci.rs
+new file mode 100644
+index 0000000..730372f
+--- /dev/null
++++ b/src/devices/src/vfio_pci.rs
+@@ -0,0 +1,1706 @@
++// Copyright 2026 The open-iov / smolvm Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Linux x86_64 VFIO-mdev PCIe GPU passthrough device.
++//!
++//! Exposes a minimal 3-device PCIe topology via x86 PCI Configuration Mechanism #1
++//! (`0xCF8`/`0xCFC`):
++//! - `00:00.0`: Intel 440FX Host Bridge (`8086:1237`, class `06:00:00`, header `0x00`)
++//! - `00:01.0`: PCIe Root Port (`8086:3420`, class `06:04:00`, header `0x01`,
++//!   bus `0 -> 1`, Gen4 x16 PCIe capability at `0x40`)
++//! - `01:00.0`: VFIO-mdev PCIe Endpoint backed by `/dev/vfio/vfio` + `/dev/vfio/<group>`
++//!
++//! Placing the mediated GPU at `01:00.0` behind Root Port `00:01.0` ensures the guest
++//! Linux kernel enumerates it as a true PCIe Endpoint (with valid Gen4 x16 `LnkCap`/
++//! `LnkSta`) rather than an RCiEP, which NVIDIA `nvidia.ko` + `nvidia_uvm` (`cuInit`)
++//! require.
++
++#![cfg_attr(
++    not(all(target_os = "linux", target_arch = "x86_64")),
++    allow(dead_code)
++)]
++
++use std::io;
++
++/// PCI Configuration Mechanism #1 base I/O port (`CONFIG_ADDRESS` + `CONFIG_DATA`).
++pub const PCI_CONFIG_IO_PORT: u64 = 0x0CF8;
++/// Length of the PCI Type 1 configuration I/O port window (`0xCF8..=0xCFF`).
++pub const PCI_CONFIG_IO_LEN: u64 = 8;
++
++/// Fixed guest physical addresses and window sizes for the GPU BARs inside the
++/// x86_64 32-bit MMIO hole (`0xD000_0000..0x1_0000_0000`).
++pub const PCI_BAR0_ADDR: u64 = 0xD200_0000;
++pub const PCI_BAR0_SIZE: u64 = 16 << 20; // 16 MiB (32-bit non-prefetchable)
++pub const PCI_BAR1_ADDR: u64 = 0xE000_0000;
++pub const PCI_BAR1_SIZE: u64 = 256 << 20; // 256 MiB (64-bit prefetchable)
++pub const PCI_BAR3_ADDR: u64 = 0xF000_0000;
++pub const PCI_BAR3_SIZE: u64 = 32 << 20; // 32 MiB (64-bit prefetchable)
++
++const MSIX_TABLE_OFFSET: u64 = 0x2000;
++const MSIX_TABLE_ENTRIES: usize = 32;
++const MSIX_TABLE_SIZE: u64 = (MSIX_TABLE_ENTRIES as u64) * 16; // 0x200
++const MSIX_PBA_OFFSET: u64 = 0x3000;
++const MSIX_PBA_SIZE: u64 = 16; // 0x3000..0x3010
++
++const MSI_CAP_OFFSET: usize = 0x48;
++const MSIX_CAP_OFFSET: usize = 0x68;
++
++/// Emulated 256-byte PCI config space for `00:00.0` (Host Bridge `8086:1237`).
++struct HostBridgeConfig {
++    regs: [u8; 256],
++}
++
++impl HostBridgeConfig {
++    fn new() -> Self {
++        let mut regs = [0u8; 256];
++        // Vendor 0x8086, Device 0x1237
++        regs[0x00..0x02].copy_from_slice(&0x8086u16.to_le_bytes());
++        regs[0x02..0x04].copy_from_slice(&0x1237u16.to_le_bytes());
++        // Command: Memory Space + Bus Master
++        regs[0x04..0x06].copy_from_slice(&0x0006u16.to_le_bytes());
++        // Revision 0x02, Class 06:00:00 (Host Bridge)
++        regs[0x08] = 0x02;
++        regs[0x0b] = 0x06;
++        // Header Type 0x00 (single-function Type 0)
++        regs[0x0e] = 0x00;
++        Self { regs }
++    }
++
++    fn read(&self, offset: usize, data: &mut [u8]) {
++        for (i, dst) in data.iter_mut().enumerate() {
++            let pos = offset + i;
++            *dst = if pos < self.regs.len() {
++                self.regs[pos]
++            } else {
++                0xFF
++            };
++        }
++    }
++
++    fn write(&mut self, offset: usize, data: &[u8]) {
++        for (i, &byte) in data.iter().enumerate() {
++            let pos = offset + i;
++            if matches!(pos, 0x04 | 0x05 | 0x0c | 0x0d) {
++                self.regs[pos] = byte;
++            }
++        }
++    }
++}
++
++/// Emulated 256-byte PCI config space for `00:01.0` (PCIe Root Port `8086:3420`).
++struct RootPortConfig {
++    regs: [u8; 256],
++}
++
++impl RootPortConfig {
++    fn new() -> Self {
++        let mut regs = [0u8; 256];
++        // Vendor 0x8086, Device 0x3420 (PCIe Root Port)
++        regs[0x00..0x02].copy_from_slice(&0x8086u16.to_le_bytes());
++        regs[0x02..0x04].copy_from_slice(&0x3420u16.to_le_bytes());
++        // Command: Memory Space + Bus Master
++        regs[0x04..0x06].copy_from_slice(&0x0006u16.to_le_bytes());
++        // Status: Capabilities List present (bit 4)
++        regs[0x06..0x08].copy_from_slice(&0x0010u16.to_le_bytes());
++        // Class 06:04:00 (PCI-to-PCI Bridge)
++        regs[0x0a] = 0x04;
++        regs[0x0b] = 0x06;
++        // Header Type 0x01 (Type 1 PCI-to-PCI Bridge)
++        regs[0x0e] = 0x01;
++        // Primary=0, Secondary=1, Subordinate=1
++        regs[0x18] = 0x00;
++        regs[0x19] = 0x01;
++        regs[0x1a] = 0x01;
++        // I/O window disabled (base > limit)
++        regs[0x1c] = 0xF0;
++        regs[0x1d] = 0x00;
++        // Non-prefetchable memory window: 0xD200_0000..0xDFFF_FFFF (covers BAR0 at 0xD200_0000,
++        // disjoint from the prefetchable window so Linux claims both windows without conflict).
++        regs[0x20..0x22].copy_from_slice(&0xD200u16.to_le_bytes());
++        regs[0x22..0x24].copy_from_slice(&0xDFF0u16.to_le_bytes());
++        // Prefetchable memory window (64-bit capable, bit 0 = 1): 0xE000_0000..0xF1FF_FFFF
++        // (covers BAR1 0xE000_0000..0xEFFF_FFFF and BAR3 0xF000_0000..0xF1FF_FFFF).
++        regs[0x24..0x26].copy_from_slice(&0xE001u16.to_le_bytes());
++        regs[0x26..0x28].copy_from_slice(&0xF1F1u16.to_le_bytes());
++        // Prefetchable Base/Limit Upper 32 bits = 0
++        regs[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
++        regs[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
++        // Capabilities Pointer -> 0x40 (PCIe Capability)
++        regs[0x34] = 0x40;
++
++        // 0x40: PCI Express Capability v2, Device/Port Type = 4 (Root Port)
++        regs[0x40] = 0x10; // Cap ID: PCI Express
++        regs[0x41] = 0x00; // Next Cap Ptr: end
++        regs[0x42..0x44].copy_from_slice(&0x0042u16.to_le_bytes()); // v2 | (Root Port << 4)
++        // Device Capabilities (0x44): Max Payload Size 256B
++        regs[0x44..0x48].copy_from_slice(&0x0000_0001u32.to_le_bytes());
++        // Link Capabilities (0x4C): Gen4 (4) x16 (0x10 << 4 = 0x100) -> 0x0000_0104
++        regs[0x4c..0x50].copy_from_slice(&0x0000_0104u32.to_le_bytes());
++        // Link Status (0x52): Gen4 x16 -> 0x0104
++        regs[0x52..0x54].copy_from_slice(&0x0104u16.to_le_bytes());
++        // Link Capabilities 2 (0x6C): Supported Link Speeds Gen1..Gen4 (bits 1..4 = 0x1E)
++        regs[0x6c..0x70].copy_from_slice(&0x0000_001Eu32.to_le_bytes());
++        // Link Control 2 (0x70): Target Link Speed = Gen4 (4)
++        regs[0x70..0x72].copy_from_slice(&0x0004u16.to_le_bytes());
++
++        Self { regs }
++    }
++
++    fn read(&self, offset: usize, data: &mut [u8]) {
++        for (i, dst) in data.iter_mut().enumerate() {
++            let pos = offset + i;
++            *dst = if pos < self.regs.len() {
++                self.regs[pos]
++            } else {
++                0xFF
++            };
++        }
++    }
++
++    fn write(&mut self, offset: usize, data: &[u8]) {
++        for (i, &byte) in data.iter().enumerate() {
++            let pos = offset + i;
++            match pos {
++                0x04 | 0x05 | 0x0c | 0x0d | 0x18..=0x1b | 0x28..=0x2f | 0x3c | 0x3e | 0x3f
++                | 0x48 | 0x49 | 0x50 | 0x51 | 0x70 | 0x71 => {
++                    self.regs[pos] = byte;
++                }
++                // I/O Base/Limit: low 4 bits RO (0)
++                0x1c | 0x1d => {
++                    self.regs[pos] = byte & 0xF0;
++                }
++                // Non-pref Memory Base/Limit low byte: low 4 bits RO (0)
++                0x20 | 0x22 => {
++                    self.regs[pos] = byte & 0xF0;
++                }
++                0x21 | 0x23 => {
++                    self.regs[pos] = byte;
++                }
++                // Prefetchable Memory Base/Limit low byte: low 4 bits RO (0x1 = 64-bit)
++                0x24 | 0x26 => {
++                    self.regs[pos] = (byte & 0xF0) | 0x01;
++                }
++                0x25 | 0x27 => {
++                    self.regs[pos] = byte;
++                }
++                _ => {}
++            }
++        }
++    }
++}
++
++/// Manages guest BAR registers (`0x10..0x28`) and Expansion ROM (`0x30..0x34`)
++/// for the VFIO-mdev GPU, handling standard `0xFFFF_FFFF` BAR sizing probes.
++struct GpuBarShadow {
++    bar0_size: u64,
++    bar1_size: u64,
++    bar3_size: u64,
++    /// Current 32-bit values of BAR0..BAR5 (`0x10..0x28`).
++    bars: [u32; 6],
++    /// Guest-assigned (non-probe) 32-bit BAR values.
++    assigned: [u32; 6],
++}
++
++impl GpuBarShadow {
++    fn new(bar0_size: u64, bar1_size: u64, bar3_size: u64) -> Self {
++        let initial = [
++            PCI_BAR0_ADDR as u32,
++            (PCI_BAR1_ADDR as u32) | 0x0C,
++            (PCI_BAR1_ADDR >> 32) as u32,
++            (PCI_BAR3_ADDR as u32) | 0x0C,
++            (PCI_BAR3_ADDR >> 32) as u32,
++            0,
++        ];
++        Self {
++            bar0_size,
++            bar1_size,
++            bar3_size,
++            bars: initial,
++            assigned: initial,
++        }
++    }
++
++    fn read_byte(&self, reg_off: usize) -> u8 {
++        if (0x10..0x28).contains(&reg_off) {
++            let idx = (reg_off - 0x10) / 4;
++            let shift = ((reg_off - 0x10) % 4) * 8;
++            (self.bars[idx] >> shift) as u8
++        } else {
++            // Expansion ROM BAR (`0x30..0x34`): not present
++            0
++        }
++    }
++
++    /// Handle a 32-bit aligned BAR write at `0x10..0x28`.
++    /// Returns `Some(masked_val)` if the write assigns an address (not a sizing probe)
++    /// and should be mirrored to the VFIO config region.
++    fn write_dword(&mut self, reg_off: usize, val: u32) -> Option<u32> {
++        let idx = match reg_off {
++            0x10 => 0,
++            0x14 => 1,
++            0x18 => 2,
++            0x1c => 3,
++            0x20 => 4,
++            0x24 => 5,
++            _ => return None,
++        };
++
++        let is_probe = val >= 0xFFFF_FFF0;
++        match idx {
++            // BAR0: 32-bit non-prefetchable
++            0 => {
++                let mask = !(self.bar0_size.saturating_sub(1)) as u32;
++                if is_probe {
++                    self.bars[0] = mask;
++                    None
++                } else {
++                    let masked = val & mask;
++                    self.bars[0] = masked;
++                    self.assigned[0] = masked;
++                    Some(masked)
++                }
++            }
++            // BAR1 low: 64-bit prefetchable (flags = 0x0C)
++            1 => {
++                let mask = !(self.bar1_size.saturating_sub(1)) as u32;
++                if is_probe {
++                    self.bars[1] = mask | 0x0C;
++                    None
++                } else {
++                    let masked = (val & mask) | 0x0C;
++                    self.bars[1] = masked;
++                    self.assigned[1] = masked;
++                    Some(masked)
++                }
++            }
++            // BAR1 high (upper 32 bits of 64-bit BAR1)
++            2 => {
++                if val == 0xFFFF_FFFF {
++                    let hi_mask = (!(self.bar1_size.saturating_sub(1)) >> 32) as u32;
++                    self.bars[2] = hi_mask;
++                    None
++                } else {
++                    self.bars[2] = val;
++                    self.assigned[2] = val;
++                    Some(val)
++                }
++            }
++            // BAR3 low (`0x1c`): 64-bit prefetchable (flags = 0x0C)
++            3 => {
++                let mask = !(self.bar3_size.saturating_sub(1)) as u32;
++                if is_probe {
++                    self.bars[3] = mask | 0x0C;
++                    None
++                } else {
++                    let masked = (val & mask) | 0x0C;
++                    self.bars[3] = masked;
++                    self.assigned[3] = masked;
++                    Some(masked)
++                }
++            }
++            // BAR3 high (`0x20`, upper 32 bits of 64-bit BAR3)
++            4 => {
++                if val == 0xFFFF_FFFF {
++                    let hi_mask = (!(self.bar3_size.saturating_sub(1)) >> 32) as u32;
++                    self.bars[4] = hi_mask;
++                    None
++                } else {
++                    self.bars[4] = val;
++                    self.assigned[4] = val;
++                    Some(val)
++                }
++            }
++            // BAR5 (`0x24`): unused
++            5 => {
++                self.bars[5] = 0;
++                None
++            }
++            _ => None,
++        }
++    }
++}
++
++/// Shared MSI / MSI-X interrupt configuration & MSI-X table/PBA state.
++struct IrqState {
++    /// MSI-X table: 32 entries × `[msg_addr_lo, msg_addr_hi, msg_data, vec_ctrl]`.
++    msix_table: [[u32; 4]; MSIX_TABLE_ENTRIES],
++    /// MSI-X Pending Bit Array (16 bytes at BAR0 + 0x3000..0x3010).
++    msix_pba: [u64; 2],
++    /// Initial RO bits of MSI Message Control (e.g., bit 7 = 64-bit capable).
++    msi_ctrl_ro: u16,
++    /// Current MSI Message Control (`0x4A..0x4C`).
++    msi_ctrl: u16,
++    /// MSI 64-bit Message Address & Data (`0x4C..0x56`).
++    msi_addr_lo: u32,
++    msi_addr_hi: u32,
++    msi_data: u16,
++    /// Initial RO bits of MSI-X Message Control (bits 10:0 = Table Size - 1).
++    msix_ctrl_ro: u16,
++    /// Current MSI-X Message Control (`0x6A..0x6C`).
++    msix_ctrl: u16,
++}
++
++impl IrqState {
++    fn new(initial_msi_ctrl: u16, initial_msix_ctrl: u16) -> Self {
++        let mut msix_table = [[0u32; 4]; MSIX_TABLE_ENTRIES];
++        // Per PCIe spec, every MSI-X vector starts masked (vec_ctrl bit 0 = 1).
++        for entry in &mut msix_table {
++            entry[3] = 1;
++        }
++        Self {
++            msix_table,
++            msix_pba: [0u64; 2],
++            msi_ctrl_ro: initial_msi_ctrl & 0x008E, // 64-bit cap + MMC bits
++            msi_ctrl: initial_msi_ctrl & !0x0001,
++            msi_addr_lo: 0,
++            msi_addr_hi: 0,
++            msi_data: 0,
++            msix_ctrl_ro: initial_msix_ctrl & 0x07FF, // Table Size bits
++            msix_ctrl: initial_msix_ctrl & 0x07FF,
++        }
++    }
++
++    fn msi_enabled(&self) -> bool {
++        (self.msi_ctrl & 0x0001) != 0
++    }
++
++    fn msix_enabled(&self) -> bool {
++        (self.msix_ctrl & 0x8000) != 0
++    }
++
++    fn msix_func_masked(&self) -> bool {
++        (self.msix_ctrl & 0x4000) != 0
++    }
++
++    fn read_msix_table(&self, rel_off: usize, data: &mut [u8]) {
++        for (i, dst) in data.iter_mut().enumerate() {
++            let pos = rel_off + i;
++            let vec = pos / 16;
++            let dword = (pos % 16) / 4;
++            let byte = pos % 4;
++            if vec < MSIX_TABLE_ENTRIES {
++                *dst = (self.msix_table[vec][dword] >> (byte * 8)) as u8;
++            } else {
++                *dst = 0;
++            }
++        }
++    }
++
++    /// Writes bytes to the MSI-X table. Returns `true` if vector 0 may now be deliverable.
++    fn write_msix_table(&mut self, rel_off: usize, data: &[u8]) -> bool {
++        let mut vec0_touched = false;
++        for (i, &b) in data.iter().enumerate() {
++            let pos = rel_off + i;
++            let vec = pos / 16;
++            let dword = (pos % 16) / 4;
++            let byte = pos % 4;
++            if vec < MSIX_TABLE_ENTRIES {
++                let shift = byte * 8;
++                let mask = !(0xFFu32 << shift);
++                self.msix_table[vec][dword] =
++                    (self.msix_table[vec][dword] & mask) | ((b as u32) << shift);
++                if vec == 0 {
++                    vec0_touched = true;
++                }
++            }
++        }
++        vec0_touched
++    }
++
++    fn read_msix_pba(&self, rel_off: usize, data: &mut [u8]) {
++        let mut raw = [0u8; 16];
++        raw[0..8].copy_from_slice(&self.msix_pba[0].to_le_bytes());
++        raw[8..16].copy_from_slice(&self.msix_pba[1].to_le_bytes());
++        for (i, dst) in data.iter_mut().enumerate() {
++            let pos = rel_off + i;
++            *dst = if pos < raw.len() { raw[pos] } else { 0 };
++        }
++    }
++
++    /// Apply a guest config write overlapping MSI (`0x48..0x56`) or MSI-X (`0x68..0x6C`).
++    /// Updates `sanitized` in place with RO bits preserved so VFIO config stays consistent.
++    /// Returns `(msi_enable_changed, msix_enable_changed)`.
++    fn apply_config_write(&mut self, reg_off: usize, sanitized: &mut [u8]) -> (bool, bool) {
++        let old_msi_en = self.msi_enabled();
++        let old_msix_en = self.msix_enabled();
++
++        let mut msi_ctrl_bytes = self.msi_ctrl.to_le_bytes();
++        let mut msi_lo_bytes = self.msi_addr_lo.to_le_bytes();
++        let mut msi_hi_bytes = self.msi_addr_hi.to_le_bytes();
++        let mut msi_data_bytes = self.msi_data.to_le_bytes();
++        let mut msix_ctrl_bytes = self.msix_ctrl.to_le_bytes();
++
++        let mut msi_ctrl_dirty = false;
++        let mut msix_ctrl_dirty = false;
++
++        for (i, byte) in sanitized.iter_mut().enumerate() {
++            let pos = reg_off + i;
++            match pos {
++                0x4a..=0x4b => {
++                    msi_ctrl_bytes[pos - 0x4a] = *byte;
++                    msi_ctrl_dirty = true;
++                }
++                0x4c..=0x4f => {
++                    msi_lo_bytes[pos - 0x4c] = *byte;
++                }
++                0x50..=0x53 => {
++                    msi_hi_bytes[pos - 0x50] = *byte;
++                }
++                0x54..=0x55 => {
++                    msi_data_bytes[pos - 0x54] = *byte;
++                }
++                0x6a..=0x6b => {
++                    msix_ctrl_bytes[pos - 0x6a] = *byte;
++                    msix_ctrl_dirty = true;
++                }
++                _ => {}
++            }
++        }
++
++        if msi_ctrl_dirty {
++            let raw = u16::from_le_bytes(msi_ctrl_bytes);
++            // Preserve RO capability bits (64-bit cap + MMC); only bit 0 (MSI Enable) is writable for 1 vector.
++            self.msi_ctrl = (raw & 0x0001) | self.msi_ctrl_ro;
++            let fixed = self.msi_ctrl.to_le_bytes();
++            for (i, byte) in sanitized.iter_mut().enumerate() {
++                let pos = reg_off + i;
++                if (0x4a..=0x4b).contains(&pos) {
++                    *byte = fixed[pos - 0x4a];
++                }
++            }
++        }
++
++        self.msi_addr_lo = u32::from_le_bytes(msi_lo_bytes);
++        self.msi_addr_hi = u32::from_le_bytes(msi_hi_bytes);
++        self.msi_data = u16::from_le_bytes(msi_data_bytes);
++
++        if msix_ctrl_dirty {
++            let raw = u16::from_le_bytes(msix_ctrl_bytes);
++            // Preserve RO Table Size bits (10:0); bits 14 (Function Mask) and 15 (Enable) are RW.
++            self.msix_ctrl = (raw & 0xC000) | self.msix_ctrl_ro;
++            let fixed = self.msix_ctrl.to_le_bytes();
++            for (i, byte) in sanitized.iter_mut().enumerate() {
++                let pos = reg_off + i;
++                if (0x6a..=0x6b).contains(&pos) {
++                    *byte = fixed[pos - 0x6a];
++                }
++            }
++        }
++
++        (
++            self.msi_enabled() != old_msi_en,
++            self.msix_enabled() != old_msix_en,
++        )
++    }
++
++    /// Resolve the MSI/MSI-X message to inject when VFIO signals an interrupt.
++    /// If MSI-X is enabled but vector 0 (or the function) is currently masked,
++    /// latches Pending Bit 0 in the PBA and returns `None`.
++    fn next_msi_message(&mut self) -> Option<(u32, u32, u32)> {
++        if self.msix_enabled() {
++            let entry = self.msix_table[0];
++            if self.msix_func_masked() || (entry[3] & 1) != 0 {
++                self.msix_pba[0] |= 1;
++                return None;
++            }
++            if entry[0] != 0 {
++                return Some((entry[0], entry[1], entry[2]));
++            }
++            return None;
++        }
++        if self.msi_enabled() && self.msi_addr_lo != 0 {
++            return Some((self.msi_addr_lo, self.msi_addr_hi, u32::from(self.msi_data)));
++        }
++        None
++    }
++
++    /// If a deferred MSI-X interrupt was latched in PBA bit 0 while masked and
++    /// vector 0 is now deliverable, clear PBA bit 0 and return its message.
++    fn take_deferred_msix_message(&mut self) -> Option<(u32, u32, u32)> {
++        if self.msix_enabled() && !self.msix_func_masked() && (self.msix_pba[0] & 1) != 0 {
++            let entry = self.msix_table[0];
++            if (entry[3] & 1) == 0 && entry[0] != 0 {
++                self.msix_pba[0] &= !1;
++                return Some((entry[0], entry[1], entry[2]));
++            }
++        }
++        None
++    }
++}
++
++/// Decoded x86 PCI Type 1 `CONFIG_ADDRESS` (`0xCF8`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct PciConfigAddress {
++    enabled: bool,
++    bus: u8,
++    dev: u8,
++    func: u8,
++    reg_aligned: usize,
++}
++
++fn decode_config_address(raw: u32) -> PciConfigAddress {
++    PciConfigAddress {
++        enabled: (raw & 0x8000_0000) != 0,
++        bus: ((raw >> 16) & 0xFF) as u8,
++        dev: ((raw >> 11) & 0x1F) as u8,
++        func: ((raw >> 8) & 0x07) as u8,
++        reg_aligned: (raw & 0xFC) as usize,
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Linux x86_64 VFIO-mdev + KVM implementation
++// ---------------------------------------------------------------------------
++
++#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++mod linux_x86_64 {
++    use super::*;
++    use crate::BusDevice;
++    use kvm_ioctls::VmFd;
++    use std::ffi::CString;
++    use std::mem::size_of;
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++    use std::path::Path;
++    use std::sync::{Arc, Mutex};
++    use std::thread::{self, JoinHandle};
++    use utils::eventfd::{EFD_NONBLOCK, EventFd};
++    use vm_memory::{Address, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
++
++    // Linux <linux/vfio.h> ioctl numbers: _IO(';', 100 + N) = 0x3b64 + N
++    const VFIO_GET_API_VERSION: libc::c_ulong = 0x3b64;
++    const VFIO_CHECK_EXTENSION: libc::c_ulong = 0x3b65;
++    const VFIO_SET_IOMMU: libc::c_ulong = 0x3b66;
++    const VFIO_GROUP_GET_STATUS: libc::c_ulong = 0x3b67;
++    const VFIO_GROUP_SET_CONTAINER: libc::c_ulong = 0x3b68;
++    const VFIO_GROUP_GET_DEVICE_FD: libc::c_ulong = 0x3b6a;
++    const VFIO_DEVICE_GET_REGION_INFO: libc::c_ulong = 0x3b6c;
++    const VFIO_DEVICE_SET_IRQS: libc::c_ulong = 0x3b6e;
++    const VFIO_IOMMU_MAP_DMA: libc::c_ulong = 0x3b71;
++
++    const VFIO_API_VERSION: libc::c_int = 0;
++    const VFIO_TYPE1_IOMMU: libc::c_ulong = 1;
++    const VFIO_TYPE1V2_IOMMU: libc::c_ulong = 3;
++    const VFIO_GROUP_FLAGS_VIABLE: u32 = 1 << 0;
++
++    const VFIO_DMA_MAP_FLAG_READ: u32 = 1 << 0;
++    const VFIO_DMA_MAP_FLAG_WRITE: u32 = 1 << 1;
++
++    const VFIO_PCI_BAR0_REGION_INDEX: u32 = 0;
++    const VFIO_PCI_BAR1_REGION_INDEX: u32 = 1;
++    const VFIO_PCI_BAR3_REGION_INDEX: u32 = 3;
++    const VFIO_PCI_CONFIG_REGION_INDEX: u32 = 7;
++
++    const VFIO_PCI_INTX_IRQ_INDEX: u32 = 0;
++    const VFIO_PCI_MSI_IRQ_INDEX: u32 = 1;
++    const VFIO_PCI_MSIX_IRQ_INDEX: u32 = 2;
++
++    const VFIO_IRQ_SET_DATA_NONE: u32 = 1 << 0;
++    const VFIO_IRQ_SET_DATA_EVENTFD: u32 = 1 << 2;
++    const VFIO_IRQ_SET_ACTION_TRIGGER: u32 = 1 << 5;
++
++    // Linux <linux/kvm.h>: _IOW(KVMIO=0xAE, 0xa5, struct kvm_msi [32 bytes])
++    const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_AEA5;
++
++    #[repr(C)]
++    struct VfioGroupStatus {
++        argsz: u32,
++        flags: u32,
++    }
++
++    #[repr(C)]
++    struct VfioIommuType1DmaMap {
++        argsz: u32,
++        flags: u32,
++        vaddr: u64,
++        iova: u64,
++        size: u64,
++    }
++
++    #[repr(C)]
++    struct VfioRegionInfo {
++        argsz: u32,
++        flags: u32,
++        index: u32,
++        cap_offset: u32,
++        size: u64,
++        offset: u64,
++    }
++
++    #[repr(C)]
++    struct VfioIrqSetHeader {
++        argsz: u32,
++        flags: u32,
++        index: u32,
++        start: u32,
++        count: u32,
++    }
++
++    #[repr(C)]
++    struct VfioIrqSetOneFd {
++        hdr: VfioIrqSetHeader,
++        fd: i32,
++    }
++
++    #[repr(C)]
++    struct KvmMsi {
++        address_lo: u32,
++        address_hi: u32,
++        data: u32,
++        flags: u32,
++        devid: u32,
++        pad: [u8; 12],
++    }
++
++    #[derive(Clone, Copy, Debug)]
++    struct VfioRegion {
++        offset: u64,
++        size: u64,
++    }
++
++    fn open_rdwr_cloexec(path: &str) -> io::Result<OwnedFd> {
++        let c_path = CString::new(path)
++            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
++        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
++    }
++
++    fn dup_cloexec(raw_fd: RawFd) -> io::Result<OwnedFd> {
++        let fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
++    }
++
++    fn query_region_info(device_fd: RawFd, index: u32) -> io::Result<VfioRegion> {
++        let mut info = VfioRegionInfo {
++            argsz: size_of::<VfioRegionInfo>() as u32,
++            flags: 0,
++            index,
++            cap_offset: 0,
++            size: 0,
++            offset: 0,
++        };
++        let rc = unsafe { libc::ioctl(device_fd, VFIO_DEVICE_GET_REGION_INFO as _, &mut info) };
++        if rc < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(VfioRegion {
++            offset: info.offset,
++            size: info.size,
++        })
++    }
++
++    fn pread_exact_chunked(fd: RawFd, offset: u64, buf: &mut [u8]) -> io::Result<()> {
++        let mut done = 0usize;
++        while done < buf.len() {
++            let chunk = (buf.len() - done).min(8);
++            let n = unsafe {
++                libc::pread(
++                    fd,
++                    buf[done..].as_mut_ptr().cast(),
++                    chunk,
++                    (offset + done as u64) as libc::off_t,
++                )
++            };
++            if n < 0 {
++                return Err(io::Error::last_os_error());
++            }
++            if n == 0 {
++                return Err(io::Error::new(
++                    io::ErrorKind::UnexpectedEof,
++                    "short pread from VFIO device",
++                ));
++            }
++            done += n as usize;
++        }
++        Ok(())
++    }
++
++    fn pwrite_exact_chunked(fd: RawFd, offset: u64, buf: &[u8]) -> io::Result<()> {
++        let mut done = 0usize;
++        while done < buf.len() {
++            let chunk = (buf.len() - done).min(8);
++            let n = unsafe {
++                libc::pwrite(
++                    fd,
++                    buf[done..].as_ptr().cast(),
++                    chunk,
++                    (offset + done as u64) as libc::off_t,
++                )
++            };
++            if n < 0 {
++                return Err(io::Error::last_os_error());
++            }
++            if n == 0 {
++                return Err(io::Error::new(
++                    io::ErrorKind::WriteZero,
++                    "short pwrite to VFIO device",
++                ));
++            }
++            done += n as usize;
++        }
++        Ok(())
++    }
++
++    fn vfio_set_irq_eventfd(device_fd: RawFd, index: u32, vector: u32, efd: RawFd) -> io::Result<()> {
++        let req = VfioIrqSetOneFd {
++            hdr: VfioIrqSetHeader {
++                argsz: size_of::<VfioIrqSetOneFd>() as u32,
++                flags: VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
++                index,
++                start: vector,
++                count: 1,
++            },
++            fd: efd,
++        };
++        let rc = unsafe { libc::ioctl(device_fd, VFIO_DEVICE_SET_IRQS as _, &req) };
++        if rc < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    fn vfio_disable_irq(device_fd: RawFd, index: u32) -> io::Result<()> {
++        let req = VfioIrqSetHeader {
++            argsz: size_of::<VfioIrqSetHeader>() as u32,
++            flags: VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER,
++            index,
++            start: 0,
++            count: 0,
++        };
++        let rc = unsafe { libc::ioctl(device_fd, VFIO_DEVICE_SET_IRQS as _, &req) };
++        if rc < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    fn kvm_signal_msi(vm_fd: RawFd, address_lo: u32, address_hi: u32, data: u32) {
++        let msi = KvmMsi {
++            address_lo,
++            address_hi,
++            data,
++            flags: 0,
++            devid: 0,
++            pad: [0u8; 12],
++        };
++        let rc = unsafe { libc::ioctl(vm_fd, KVM_SIGNAL_MSI as _, &msi) };
++        if rc < 0 {
++            let err = io::Error::last_os_error();
++            warn!(
++                "vfio-pci: KVM_SIGNAL_MSI(addr={:#x}:{:#010x}, data={:#x}) failed: {err}",
++                address_hi, address_lo, data
++            );
++        }
++    }
++
++    struct IrqPoller {
++        stop_efd: EventFd,
++        handle: Option<JoinHandle<()>>,
++    }
++
++    impl Drop for IrqPoller {
++        fn drop(&mut self) {
++            let _ = self.stop_efd.write(1);
++            if let Some(handle) = self.handle.take() {
++                let _ = handle.join();
++            }
++        }
++    }
++
++    /// Shared ownership of the VFIO file descriptors, KVM VM dup fd, IRQ state,
++    /// and poller thread. Dropped in field order: poller joins first, then
++    /// `device_fd`, then `group_fd`, then `container_fd`.
++    struct VfioDeviceInner {
++        _poller: IrqPoller,
++        _intx_efd: EventFd,
++        msi_efd: EventFd,
++        kvm_vm_fd: OwnedFd,
++        irq_state: Arc<Mutex<IrqState>>,
++        cfg_region: VfioRegion,
++        bar0_region: VfioRegion,
++        bar1_region: VfioRegion,
++        bar3_region: VfioRegion,
++        device_fd: OwnedFd,
++        _group_fd: OwnedFd,
++        _container_fd: OwnedFd,
++    }
++
++    impl VfioDeviceInner {
++        fn sync_vfio_irqs(&self, msi_changed: bool, msix_changed: bool) {
++            let (msi_en, msix_en) = {
++                let st = self.irq_state.lock().unwrap();
++                (st.msi_enabled(), st.msix_enabled())
++            };
++            let dev_fd = self.device_fd.as_raw_fd();
++            if msix_changed {
++                if msix_en {
++                    if let Err(e) = vfio_set_irq_eventfd(
++                        dev_fd,
++                        VFIO_PCI_MSIX_IRQ_INDEX,
++                        0,
++                        self.msi_efd.as_raw_fd(),
++                    ) {
++                        warn!("vfio-pci: enable MSI-X vector 0 failed: {e}");
++                    } else {
++                        info!("vfio-pci: MSI-X vector 0 enabled");
++                    }
++                } else if let Err(e) = vfio_disable_irq(dev_fd, VFIO_PCI_MSIX_IRQ_INDEX) {
++                    warn!("vfio-pci: disable MSI-X failed: {e}");
++                }
++            }
++            if msi_changed {
++                if msi_en {
++                    if let Err(e) = vfio_set_irq_eventfd(
++                        dev_fd,
++                        VFIO_PCI_MSI_IRQ_INDEX,
++                        0,
++                        self.msi_efd.as_raw_fd(),
++                    ) {
++                        warn!("vfio-pci: enable MSI vector 0 failed: {e}");
++                    } else {
++                        info!("vfio-pci: MSI vector 0 enabled");
++                    }
++                } else if let Err(e) = vfio_disable_irq(dev_fd, VFIO_PCI_MSI_IRQ_INDEX) {
++                    warn!("vfio-pci: disable MSI failed: {e}");
++                }
++            }
++        }
++
++        fn flush_deferred_msix(&self) {
++            let msg = self.irq_state.lock().unwrap().take_deferred_msix_message();
++            if let Some((addr_lo, addr_hi, data)) = msg {
++                kvm_signal_msi(self.kvm_vm_fd.as_raw_fd(), addr_lo, addr_hi, data);
++            }
++        }
++    }
++
++    /// PCI Type 1 Config Space `BusDevice` registered on x86_64 PIO ports `0xCF8..=0xCFF`.
++    pub struct PciConfigBus {
++        config_address: u32,
++        host_bridge: HostBridgeConfig,
++        root_port: RootPortConfig,
++        gpu_bars: GpuBarShadow,
++        vfio: Arc<VfioDeviceInner>,
++    }
++
++    impl PciConfigBus {
++        fn read_gpu_config(&self, reg_off: usize, data: &mut [u8]) {
++            if reg_off >= 256 {
++                data.fill(0xFF);
++                return;
++            }
++            let dev_fd = self.vfio.device_fd.as_raw_fd();
++            if let Err(e) = pread_exact_chunked(
++                dev_fd,
++                self.vfio.cfg_region.offset + reg_off as u64,
++                data,
++            ) {
++                warn!("vfio-pci: config pread at {reg_off:#x} len={} failed: {e}", data.len());
++                data.fill(0xFF);
++                return;
++            }
++            // Overlay shadowed BAR0..BAR5 (`0x10..0x28`) and Expansion ROM (`0x30..0x34`).
++            for (i, dst) in data.iter_mut().enumerate() {
++                let pos = reg_off + i;
++                if (0x10..0x28).contains(&pos) || (0x30..0x34).contains(&pos) {
++                    *dst = self.gpu_bars.read_byte(pos);
++                }
++            }
++        }
++
++        fn write_gpu_config(&mut self, reg_off: usize, data: &[u8]) {
++            if reg_off >= 256 || data.is_empty() {
++                return;
++            }
++            let dev_fd = self.vfio.device_fd.as_raw_fd();
++
++            // Intercept aligned 32-bit BAR writes (`0x10..0x28`) & Expansion ROM (`0x30`).
++            if data.len() == 4 && matches!(reg_off, 0x10 | 0x14 | 0x18 | 0x1c | 0x20 | 0x24) {
++                let val = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
++                if let Some(masked) = self.gpu_bars.write_dword(reg_off, val) {
++                    let expected = match reg_off {
++                        0x10 => PCI_BAR0_ADDR as u32,
++                        0x14 => (PCI_BAR1_ADDR as u32) | 0x0C,
++                        0x18 => (PCI_BAR1_ADDR >> 32) as u32,
++                        0x1c => (PCI_BAR3_ADDR as u32) | 0x0C,
++                        0x20 => (PCI_BAR3_ADDR >> 32) as u32,
++                        _ => masked,
++                    };
++                    if masked != expected {
++                        warn!(
++                            "vfio-pci: guest wrote BAR at {reg_off:#x} = {masked:#010x} (expected {expected:#010x})"
++                        );
++                    }
++                    let _ = pwrite_exact_chunked(
++                        dev_fd,
++                        self.vfio.cfg_region.offset + reg_off as u64,
++                        &masked.to_le_bytes(),
++                    );
++                }
++                return;
++            }
++            if (0x10..0x28).contains(&reg_off) || (0x30..0x34).contains(&reg_off) {
++                return;
++            }
++
++            // Copy into mutable local buffer so MSI/MSI-X RO bit clamping can sanitize writes.
++            let mut buf = [0u8; 4];
++            let len = data.len().min(buf.len());
++            buf[..len].copy_from_slice(&data[..len]);
++
++            let end = reg_off + len;
++            let overlaps_irq_caps = (reg_off < MSI_CAP_OFFSET + 0x10 && end > MSI_CAP_OFFSET)
++                || (reg_off < MSIX_CAP_OFFSET + 0x04 && end > MSIX_CAP_OFFSET);
++
++            let (msi_changed, msix_changed) = if overlaps_irq_caps {
++                self.vfio
++                    .irq_state
++                    .lock()
++                    .unwrap()
++                    .apply_config_write(reg_off, &mut buf[..len])
++            } else {
++                (false, false)
++            };
++
++            // Forward to VFIO config region (handle 1-byte high-Command write at 0x05 via 2-byte RMW
++            // because some mdev drivers only match `off == 0x04`).
++            if reg_off == 0x05 && len == 1 {
++                let mut cmd = [0u8; 2];
++                if pread_exact_chunked(dev_fd, self.vfio.cfg_region.offset + 0x04, &mut cmd).is_ok()
++                {
++                    cmd[1] = buf[0];
++                    let _ = pwrite_exact_chunked(dev_fd, self.vfio.cfg_region.offset + 0x04, &cmd);
++                }
++            } else if let Err(e) = pwrite_exact_chunked(
++                dev_fd,
++                self.vfio.cfg_region.offset + reg_off as u64,
++                &buf[..len],
++            ) {
++                debug!("vfio-pci: config pwrite at {reg_off:#x} len={len} failed: {e}");
++            }
++
++            if msi_changed || msix_changed {
++                self.vfio.sync_vfio_irqs(msi_changed, msix_changed);
++            }
++            if overlaps_irq_caps {
++                self.vfio.flush_deferred_msix();
++            }
++        }
++    }
++
++    impl BusDevice for PciConfigBus {
++        fn read(&mut self, _vcpuid: u64, offset: u64, data: &mut [u8]) {
++            if offset < 4 {
++                // CONFIG_ADDRESS (0xCF8..=0xCFB)
++                let bytes = self.config_address.to_le_bytes();
++                for (i, dst) in data.iter_mut().enumerate() {
++                    let idx = offset as usize + i;
++                    *dst = if idx < 4 { bytes[idx] } else { 0xFF };
++                }
++                return;
++            }
++            if offset < 8 {
++                // CONFIG_DATA (0xCFC..=0xCFF)
++                let addr = decode_config_address(self.config_address);
++                if !addr.enabled {
++                    data.fill(0xFF);
++                    return;
++                }
++                let reg_off = addr.reg_aligned + (offset as usize - 4);
++                match (addr.bus, addr.dev, addr.func) {
++                    (0, 0, 0) => self.host_bridge.read(reg_off, data),
++                    (0, 1, 0) => self.root_port.read(reg_off, data),
++                    (1, 0, 0) => self.read_gpu_config(reg_off, data),
++                    _ => data.fill(0xFF),
++                }
++                return;
++            }
++            data.fill(0xFF);
++        }
++
++        fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
++            if offset < 4 {
++                // CONFIG_ADDRESS (0xCF8..=0xCFB)
++                let mut bytes = self.config_address.to_le_bytes();
++                for (i, &b) in data.iter().enumerate() {
++                    let idx = offset as usize + i;
++                    if idx < 4 {
++                        bytes[idx] = b;
++                    }
++                }
++                self.config_address = u32::from_le_bytes(bytes);
++                return;
++            }
++            if offset < 8 {
++                // CONFIG_DATA (0xCFC..=0xCFF)
++                let addr = decode_config_address(self.config_address);
++                if !addr.enabled {
++                    return;
++                }
++                let reg_off = addr.reg_aligned + (offset as usize - 4);
++                match (addr.bus, addr.dev, addr.func) {
++                    (0, 0, 0) => self.host_bridge.write(reg_off, data),
++                    (0, 1, 0) => self.root_port.write(reg_off, data),
++                    (1, 0, 0) => self.write_gpu_config(reg_off, data),
++                    _ => {}
++                }
++            }
++        }
++    }
++
++    /// MMIO `BusDevice` for a VFIO-mdev BAR region (BAR0 with MSI-X table/PBA trap,
++    /// or BAR1 / BAR3 pure trapped aperture).
++    pub struct VfioBarDevice {
++        vfio: Arc<VfioDeviceInner>,
++        region: VfioRegion,
++        trap_msix: bool,
++    }
++
++    impl BusDevice for VfioBarDevice {
++        fn read(&mut self, _vcpuid: u64, offset: u64, data: &mut [u8]) {
++            if self.trap_msix {
++                if offset >= MSIX_TABLE_OFFSET && offset < MSIX_TABLE_OFFSET + MSIX_TABLE_SIZE {
++                    let rel = (offset - MSIX_TABLE_OFFSET) as usize;
++                    self.vfio.irq_state.lock().unwrap().read_msix_table(rel, data);
++                    return;
++                }
++                if offset >= MSIX_PBA_OFFSET && offset < MSIX_PBA_OFFSET + MSIX_PBA_SIZE {
++                    let rel = (offset - MSIX_PBA_OFFSET) as usize;
++                    self.vfio.irq_state.lock().unwrap().read_msix_pba(rel, data);
++                    return;
++                }
++            }
++            if offset.saturating_add(data.len() as u64) > self.region.size {
++                data.fill(0xFF);
++                return;
++            }
++            if let Err(e) = pread_exact_chunked(
++                self.vfio.device_fd.as_raw_fd(),
++                self.region.offset + offset,
++                data,
++            ) {
++                debug!(
++                    "vfio-pci: BAR pread off={offset:#x} len={} failed: {e}",
++                    data.len()
++                );
++                data.fill(0xFF);
++            }
++        }
++
++        fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
++            if self.trap_msix {
++                if offset >= MSIX_TABLE_OFFSET && offset < MSIX_TABLE_OFFSET + MSIX_TABLE_SIZE {
++                    let rel = (offset - MSIX_TABLE_OFFSET) as usize;
++                    let vec0_touched = self
++                        .vfio
++                        .irq_state
++                        .lock()
++                        .unwrap()
++                        .write_msix_table(rel, data);
++                    if vec0_touched {
++                        self.vfio.flush_deferred_msix();
++                    }
++                    return;
++                }
++                if offset >= MSIX_PBA_OFFSET && offset < MSIX_PBA_OFFSET + MSIX_PBA_SIZE {
++                    // PBA is read-only per PCIe spec.
++                    return;
++                }
++            }
++            if offset.saturating_add(data.len() as u64) > self.region.size {
++                return;
++            }
++            if let Err(e) = pwrite_exact_chunked(
++                self.vfio.device_fd.as_raw_fd(),
++                self.region.offset + offset,
++                data,
++            ) {
++                debug!(
++                    "vfio-pci: BAR pwrite off={offset:#x} len={} failed: {e}",
++                    data.len()
++                );
++            }
++        }
++    }
++
++    /// Builder output holding the live VFIO-mdev device and its bus endpoints.
++    pub struct VfioPciBridge {
++        inner: Arc<VfioDeviceInner>,
++        bar0_size: u64,
++        bar1_size: u64,
++        bar3_size: u64,
++    }
++
++    impl VfioPciBridge {
++        /// Open the VFIO-mdev device at `sysfs_path` (e.g. `/sys/bus/mdev/devices/<uuid>`),
++        /// map all guest RAM regions into the VFIO Type1v2 IOMMU container, configure
++        /// INTx / MSI / MSI-X interrupt delivery with KVM, and prepare the PCI Type 1
++        /// config bus and BAR0/BAR1/BAR3 MMIO devices.
++        pub fn new(
++            sysfs_path: &str,
++            guest_memory: &GuestMemoryMmap,
++            kvm_vm: &VmFd,
++            intx_gsi: u32,
++        ) -> io::Result<Self> {
++            let path = Path::new(sysfs_path);
++            let uuid = path
++                .file_name()
++                .and_then(|s| s.to_str())
++                .filter(|s| !s.is_empty())
++                .ok_or_else(|| {
++                    io::Error::new(
++                        io::ErrorKind::InvalidInput,
++                        format!("invalid VFIO mdev sysfs path: {sysfs_path}"),
++                    )
++                })?;
++
++            // Resolve IOMMU group from `<sysfs_path>/iommu_group` symlink basename.
++            let group_link = std::fs::read_link(path.join("iommu_group")).map_err(|e| {
++                io::Error::new(
++                    e.kind(),
++                    format!("readlink {sysfs_path}/iommu_group failed: {e}"),
++                )
++            })?;
++            let group_name = group_link
++                .file_name()
++                .and_then(|s| s.to_str())
++                .filter(|s| !s.is_empty())
++                .ok_or_else(|| {
++                    io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        format!("invalid iommu_group link: {}", group_link.display()),
++                    )
++                })?;
++            let group_dev_path = format!("/dev/vfio/{group_name}");
++
++            // 1. Open VFIO container and validate API + IOMMU extension.
++            let container_fd = open_rdwr_cloexec("/dev/vfio/vfio").map_err(|e| {
++                io::Error::new(e.kind(), format!("open /dev/vfio/vfio failed: {e}"))
++            })?;
++            let api_ver = unsafe { libc::ioctl(container_fd.as_raw_fd(), VFIO_GET_API_VERSION as _) };
++            if api_ver != VFIO_API_VERSION {
++                return Err(io::Error::other(format!(
++                    "unexpected VFIO API version: {api_ver}"
++                )));
++            }
++            let iommu_type = if unsafe {
++                libc::ioctl(
++                    container_fd.as_raw_fd(),
++                    VFIO_CHECK_EXTENSION as _,
++                    VFIO_TYPE1V2_IOMMU,
++                )
++            } > 0
++            {
++                VFIO_TYPE1V2_IOMMU
++            } else if unsafe {
++                libc::ioctl(
++                    container_fd.as_raw_fd(),
++                    VFIO_CHECK_EXTENSION as _,
++                    VFIO_TYPE1_IOMMU,
++                )
++            } > 0
++            {
++                VFIO_TYPE1_IOMMU
++            } else {
++                return Err(io::Error::other(
++                    "VFIO container supports neither TYPE1v2 nor TYPE1 IOMMU",
++                ));
++            };
++
++            // 2. Open VFIO group, verify viable, attach container, and select IOMMU.
++            let group_fd = open_rdwr_cloexec(&group_dev_path).map_err(|e| {
++                io::Error::new(e.kind(), format!("open {group_dev_path} failed: {e}"))
++            })?;
++            let mut status = VfioGroupStatus {
++                argsz: size_of::<VfioGroupStatus>() as u32,
++                flags: 0,
++            };
++            if unsafe { libc::ioctl(group_fd.as_raw_fd(), VFIO_GROUP_GET_STATUS as _, &mut status) }
++                < 0
++            {
++                return Err(io::Error::other(format!(
++                    "VFIO_GROUP_GET_STATUS failed: {}",
++                    io::Error::last_os_error()
++                )));
++            }
++            if (status.flags & VFIO_GROUP_FLAGS_VIABLE) == 0 {
++                return Err(io::Error::other(format!(
++                    "VFIO group {group_dev_path} is not viable (flags={:#x})",
++                    status.flags
++                )));
++            }
++            let container_raw = container_fd.as_raw_fd();
++            if unsafe {
++                libc::ioctl(
++                    group_fd.as_raw_fd(),
++                    VFIO_GROUP_SET_CONTAINER as _,
++                    &container_raw,
++                )
++            } < 0
++            {
++                return Err(io::Error::other(format!(
++                    "VFIO_GROUP_SET_CONTAINER failed: {}",
++                    io::Error::last_os_error()
++                )));
++            }
++            if unsafe { libc::ioctl(container_fd.as_raw_fd(), VFIO_SET_IOMMU as _, iommu_type) } < 0
++            {
++                return Err(io::Error::other(format!(
++                    "VFIO_SET_IOMMU({iommu_type}) failed: {}",
++                    io::Error::last_os_error()
++                )));
++            }
++
++            // 3. Map every guest RAM region into VFIO IOMMU DMA space.
++            for region in guest_memory.iter() {
++                let len = region.len();
++                if len == 0 {
++                    continue;
++                }
++                let dma_map = VfioIommuType1DmaMap {
++                    argsz: size_of::<VfioIommuType1DmaMap>() as u32,
++                    flags: VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE,
++                    vaddr: region.as_ptr() as u64,
++                    iova: region.start_addr().raw_value(),
++                    size: len,
++                };
++                if unsafe {
++                    libc::ioctl(
++                        container_fd.as_raw_fd(),
++                        VFIO_IOMMU_MAP_DMA as _,
++                        &dma_map,
++                    )
++                } < 0
++                {
++                    return Err(io::Error::other(format!(
++                        "VFIO_IOMMU_MAP_DMA(iova={:#x}, size={:#x}) failed: {}",
++                        dma_map.iova,
++                        dma_map.size,
++                        io::Error::last_os_error()
++                    )));
++                }
++                info!(
++                    "vfio-pci: mapped guest RAM iova={:#x} len={:#x} vaddr={:#x}",
++                    dma_map.iova, dma_map.size, dma_map.vaddr
++                );
++            }
++
++            // 4. Acquire VFIO device fd using the mdev UUID basename.
++            let uuid_c = CString::new(uuid).map_err(|_| {
++                io::Error::new(io::ErrorKind::InvalidInput, "mdev UUID contains NUL")
++            })?;
++            let dev_raw = unsafe {
++                libc::ioctl(
++                    group_fd.as_raw_fd(),
++                    VFIO_GROUP_GET_DEVICE_FD as _,
++                    uuid_c.as_ptr(),
++                )
++            };
++            if dev_raw < 0 {
++                return Err(io::Error::other(format!(
++                    "VFIO_GROUP_GET_DEVICE_FD({uuid}) failed: {}",
++                    io::Error::last_os_error()
++                )));
++            }
++            let _ = unsafe { libc::fcntl(dev_raw, libc::F_SETFD, libc::FD_CLOEXEC) };
++            let device_fd = unsafe { OwnedFd::from_raw_fd(dev_raw) };
++
++            // 5. Query config + BAR0/BAR1/BAR3 region info.
++            let cfg_region = query_region_info(device_fd.as_raw_fd(), VFIO_PCI_CONFIG_REGION_INDEX)?;
++            let bar0_region = query_region_info(device_fd.as_raw_fd(), VFIO_PCI_BAR0_REGION_INDEX)?;
++            let bar1_region = query_region_info(device_fd.as_raw_fd(), VFIO_PCI_BAR1_REGION_INDEX)?;
++            let bar3_region = query_region_info(device_fd.as_raw_fd(), VFIO_PCI_BAR3_REGION_INDEX)?;
++            if cfg_region.size < 256 {
++                return Err(io::Error::other(format!(
++                    "VFIO config region too small: {}",
++                    cfg_region.size
++                )));
++            }
++            if bar0_region.size == 0 || bar0_region.size > PCI_BAR0_SIZE {
++                return Err(io::Error::other(format!(
++                    "unexpected VFIO BAR0 size: {:#x} (max {:#x})",
++                    bar0_region.size, PCI_BAR0_SIZE
++                )));
++            }
++            if bar1_region.size == 0 || bar1_region.size > PCI_BAR1_SIZE {
++                return Err(io::Error::other(format!(
++                    "unexpected VFIO BAR1 size: {:#x} (max {:#x})",
++                    bar1_region.size, PCI_BAR1_SIZE
++                )));
++            }
++            if bar3_region.size == 0 || bar3_region.size > PCI_BAR3_SIZE {
++                return Err(io::Error::other(format!(
++                    "unexpected VFIO BAR3 size: {:#x} (max {:#x})",
++                    bar3_region.size, PCI_BAR3_SIZE
++                )));
++            }
++
++            // 6. Read initial 256-byte PCI config header and pre-program BAR GPAs + IntLine
++            //    so VFIO's BAR0+0x88000 PCFG mirror matches our fixed BAR placements.
++            let mut init_cfg = [0u8; 256];
++            pread_exact_chunked(device_fd.as_raw_fd(), cfg_region.offset, &mut init_cfg)?;
++            let vendor = u16::from_le_bytes([init_cfg[0], init_cfg[1]]);
++            let device = u16::from_le_bytes([init_cfg[2], init_cfg[3]]);
++            let initial_msi_ctrl = u16::from_le_bytes([init_cfg[0x4a], init_cfg[0x4b]]);
++            let initial_msix_ctrl = u16::from_le_bytes([init_cfg[0x6a], init_cfg[0x6b]]);
++
++            let _ = pwrite_exact_chunked(
++                device_fd.as_raw_fd(),
++                cfg_region.offset + 0x10,
++                &(PCI_BAR0_ADDR as u32).to_le_bytes(),
++            );
++            let _ = pwrite_exact_chunked(
++                device_fd.as_raw_fd(),
++                cfg_region.offset + 0x14,
++                &((PCI_BAR1_ADDR as u32) | 0x0C).to_le_bytes(),
++            );
++            let _ = pwrite_exact_chunked(
++                device_fd.as_raw_fd(),
++                cfg_region.offset + 0x18,
++                &((PCI_BAR1_ADDR >> 32) as u32).to_le_bytes(),
++            );
++            let _ = pwrite_exact_chunked(
++                device_fd.as_raw_fd(),
++                cfg_region.offset + 0x20,
++                &((PCI_BAR3_ADDR as u32) | 0x0C).to_le_bytes(),
++            );
++            let _ = pwrite_exact_chunked(
++                device_fd.as_raw_fd(),
++                cfg_region.offset + 0x24,
++                &((PCI_BAR3_ADDR >> 32) as u32).to_le_bytes(),
++            );
++            let _ = pwrite_exact_chunked(
++                device_fd.as_raw_fd(),
++                cfg_region.offset + 0x3c,
++                &[intx_gsi as u8],
++            );
++
++            // 7. Wire INTx fallback via KVM irqfd + VFIO_PCI_INTX_IRQ_INDEX.
++            let intx_efd = EventFd::new(EFD_NONBLOCK)?;
++            kvm_vm
++                .register_irqfd(&intx_efd, intx_gsi)
++                .map_err(|e| io::Error::other(format!("KVM register_irqfd(gsi={intx_gsi}): {e}")))?;
++            if let Err(e) = vfio_set_irq_eventfd(
++                device_fd.as_raw_fd(),
++                VFIO_PCI_INTX_IRQ_INDEX,
++                0,
++                intx_efd.as_raw_fd(),
++            ) {
++                warn!("vfio-pci: INTx fallback setup failed (continuing with MSI/MSI-X): {e}");
++            }
++
++            // 8. Start background MSI / MSI-X eventfd poller calling KVM_SIGNAL_MSI.
++            let msi_efd = EventFd::new(EFD_NONBLOCK)?;
++            let msi_efd_poll = msi_efd.try_clone()?;
++            let stop_efd = EventFd::new(EFD_NONBLOCK)?;
++            let stop_efd_poll = stop_efd.try_clone()?;
++
++            let kvm_vm_fd = dup_cloexec(kvm_vm.as_raw_fd())?;
++            let poller_vm_fd = dup_cloexec(kvm_vm.as_raw_fd())?;
++            let irq_state = Arc::new(Mutex::new(IrqState::new(
++                initial_msi_ctrl,
++                initial_msix_ctrl,
++            )));
++            let poller_irq_state = Arc::clone(&irq_state);
++
++            let poller_handle = thread::Builder::new()
++                .name("vfio-msi-irq".to_string())
++                .spawn(move || {
++                    let mut fds = [
++                        libc::pollfd {
++                            fd: msi_efd_poll.as_raw_fd(),
++                            events: libc::POLLIN,
++                            revents: 0,
++                        },
++                        libc::pollfd {
++                            fd: stop_efd_poll.as_raw_fd(),
++                            events: libc::POLLIN,
++                            revents: 0,
++                        },
++                    ];
++                    loop {
++                        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
++                        if rc < 0 {
++                            let err = io::Error::last_os_error();
++                            if err.kind() == io::ErrorKind::Interrupted {
++                                continue;
++                            }
++                            warn!("vfio-pci: MSI poller poll() error: {err}");
++                            break;
++                        }
++                        if (fds[1].revents & libc::POLLIN) != 0 {
++                            break;
++                        }
++                        if (fds[0].revents & libc::POLLIN) != 0 {
++                            let _ = msi_efd_poll.read();
++                            let msg = poller_irq_state.lock().unwrap().next_msi_message();
++                            if let Some((addr_lo, addr_hi, data)) = msg {
++                                kvm_signal_msi(poller_vm_fd.as_raw_fd(), addr_lo, addr_hi, data);
++                            }
++                        }
++                    }
++                })?;
++
++            info!(
++                "vfio-pci: attached mdev {uuid} ({vendor:04x}:{device:04x}) on 01:00.0 behind 00:01.0 \
++                 BAR0={:#x}+{:#x} BAR1={:#x}+{:#x} BAR3={:#x}+{:#x} INTx=GSI{intx_gsi}",
++                PCI_BAR0_ADDR,
++                bar0_region.size,
++                PCI_BAR1_ADDR,
++                bar1_region.size,
++                PCI_BAR3_ADDR,
++                bar3_region.size
++            );
++
++            let inner = Arc::new(VfioDeviceInner {
++                _poller: IrqPoller {
++                    stop_efd,
++                    handle: Some(poller_handle),
++                },
++                _intx_efd: intx_efd,
++                msi_efd,
++                kvm_vm_fd,
++                irq_state,
++                cfg_region,
++                bar0_region,
++                bar1_region,
++                bar3_region,
++                device_fd,
++                _group_fd: group_fd,
++                _container_fd: container_fd,
++            });
++
++            Ok(Self {
++                inner,
++                bar0_size: bar0_region.size,
++                bar1_size: bar1_region.size,
++                bar3_size: bar3_region.size,
++            })
++        }
++
++        /// Returns the PCI Type 1 config space `BusDevice` for PIO port `0xCF8` (len `8`).
++        pub fn config_bus_device(&self) -> Arc<Mutex<dyn BusDevice>> {
++            Arc::new(Mutex::new(PciConfigBus {
++                config_address: 0,
++                host_bridge: HostBridgeConfig::new(),
++                root_port: RootPortConfig::new(),
++                gpu_bars: GpuBarShadow::new(self.bar0_size, self.bar1_size, self.bar3_size),
++                vfio: Arc::clone(&self.inner),
++            }))
++        }
++
++        /// Returns `(gpa, size, device)` for BAR0 (`0xD200_0000`, with MSI-X table/PBA trap).
++        pub fn bar0_device(&self) -> (u64, u64, Arc<Mutex<dyn BusDevice>>) {
++            (
++                PCI_BAR0_ADDR,
++                self.bar0_size,
++                Arc::new(Mutex::new(VfioBarDevice {
++                    vfio: Arc::clone(&self.inner),
++                    region: self.inner.bar0_region,
++                    trap_msix: true,
++                })),
++            )
++        }
++
++        /// Returns `(gpa, size, device)` for BAR1 (`0xE000_0000`, 256 MiB trapped aperture).
++        pub fn bar1_device(&self) -> (u64, u64, Arc<Mutex<dyn BusDevice>>) {
++            (
++                PCI_BAR1_ADDR,
++                self.bar1_size,
++                Arc::new(Mutex::new(VfioBarDevice {
++                    vfio: Arc::clone(&self.inner),
++                    region: self.inner.bar1_region,
++                    trap_msix: false,
++                })),
++            )
++        }
++
++        /// Returns `(gpa, size, device)` for BAR3 (`0xF000_0000`, 32 MiB trapped aperture).
++        pub fn bar3_device(&self) -> (u64, u64, Arc<Mutex<dyn BusDevice>>) {
++            (
++                PCI_BAR3_ADDR,
++                self.bar3_size,
++                Arc::new(Mutex::new(VfioBarDevice {
++                    vfio: Arc::clone(&self.inner),
++                    region: self.inner.bar3_region,
++                    trap_msix: false,
++                })),
++            )
++        }
++    }
++}
++
++#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++pub use linux_x86_64::{PciConfigBus, VfioBarDevice, VfioPciBridge};
++
++#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
++pub struct VfioPciBridge;
++
++#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
++impl VfioPciBridge {
++    pub fn unsupported_error() -> io::Error {
++        io::Error::from_raw_os_error(libc::ENOSYS)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn host_bridge_and_root_port_headers_and_pcie_cap() {
++        let hb = HostBridgeConfig::new();
++        let mut id = [0u8; 4];
++        hb.read(0x00, &mut id);
++        assert_eq!(u32::from_le_bytes(id), 0x1237_8086);
++        let mut cls = [0u8; 4];
++        hb.read(0x08, &mut cls);
++        assert_eq!(cls[3], 0x06); // Host bridge
++
++        let mut rp = RootPortConfig::new();
++        rp.read(0x00, &mut id);
++        assert_eq!(u32::from_le_bytes(id), 0x3420_8086);
++        let mut hdr = [0u8; 1];
++        rp.read(0x0e, &mut hdr);
++        assert_eq!(hdr[0], 0x01); // Type 1 bridge
++
++        // Secondary & subordinate bus = 1
++        let mut buses = [0u8; 3];
++        rp.read(0x18, &mut buses);
++        assert_eq!(buses, [0, 1, 1]);
++
++        // Disjoint memory windows: non-pref 0xD200..0xDFF0, pref 64-bit 0xE001..0xF1F1
++        let mut mem_win = [0u8; 8];
++        rp.read(0x20, &mut mem_win);
++        assert_eq!(u16::from_le_bytes([mem_win[0], mem_win[1]]), 0xD200);
++        assert_eq!(u16::from_le_bytes([mem_win[2], mem_win[3]]), 0xDFF0);
++        assert_eq!(u16::from_le_bytes([mem_win[4], mem_win[5]]), 0xE001);
++        assert_eq!(u16::from_le_bytes([mem_win[6], mem_win[7]]), 0xF1F1);
++
++        // PCIe Root Port capability at 0x40: Root Port type 4, Gen4 x16 LnkCap & LnkSta
++        let mut cap = [0u8; 4];
++        rp.read(0x40, &mut cap);
++        assert_eq!(cap[0], 0x10);
++        assert_eq!(u16::from_le_bytes([cap[2], cap[3]]), 0x0042);
++
++        let mut lnkcap = [0u8; 4];
++        rp.read(0x4c, &mut lnkcap);
++        assert_eq!(u32::from_le_bytes(lnkcap), 0x0000_0104);
++
++        let mut lnksta = [0u8; 2];
++        rp.read(0x52, &mut lnksta);
++        assert_eq!(u16::from_le_bytes(lnksta), 0x0104);
++
++        // Writing 0 to pref base preserves 64-bit capability bit 0
++        rp.write(0x24, &[0xE0, 0xE0]);
++        let mut pref = [0u8; 2];
++        rp.read(0x24, &mut pref);
++        assert_eq!(u16::from_le_bytes(pref), 0xE0E1);
++    }
++
++    #[test]
++    fn bar_sizing_probes_and_assignment() {
++        let mut bars = GpuBarShadow::new(PCI_BAR0_SIZE, PCI_BAR1_SIZE, PCI_BAR3_SIZE);
++
++        let read_u32 = |b: &GpuBarShadow, off: usize| {
++            u32::from_le_bytes([
++                b.read_byte(off),
++                b.read_byte(off + 1),
++                b.read_byte(off + 2),
++                b.read_byte(off + 3),
++            ])
++        };
++
++        // Initial pre-assigned addresses
++        assert_eq!(read_u32(&bars, 0x10), 0xD200_0000);
++        assert_eq!(read_u32(&bars, 0x14), 0xE000_000C);
++        assert_eq!(read_u32(&bars, 0x18), 0x0000_0000);
++        assert_eq!(read_u32(&bars, 0x1c), 0xF000_000C);
++        assert_eq!(read_u32(&bars, 0x20), 0x0000_0000);
++        assert_eq!(read_u32(&bars, 0x24), 0x0000_0000);
++
++        // BAR0 16 MiB size probe
++        assert_eq!(bars.write_dword(0x10, 0xFFFF_FFFF), None);
++        assert_eq!(read_u32(&bars, 0x10), 0xFF00_0000);
++        assert_eq!(bars.write_dword(0x10, 0xD200_0000), Some(0xD200_0000));
++        assert_eq!(read_u32(&bars, 0x10), 0xD200_0000);
++
++        // BAR1 256 MiB 64-bit pref size probe
++        assert_eq!(bars.write_dword(0x14, 0xFFFF_FFFF), None);
++        assert_eq!(bars.write_dword(0x18, 0xFFFF_FFFF), None);
++        assert_eq!(read_u32(&bars, 0x14), 0xF000_000C);
++        assert_eq!(read_u32(&bars, 0x18), 0xFFFF_FFFF);
++        assert_eq!(bars.write_dword(0x14, 0xE000_0000), Some(0xE000_000C));
++        assert_eq!(bars.write_dword(0x18, 0), Some(0));
++
++        // BAR3 32 MiB 64-bit pref size probe (config offsets 0x1c / 0x20)
++        assert_eq!(bars.write_dword(0x1c, 0xFFFF_FFFF), None);
++        assert_eq!(bars.write_dword(0x20, 0xFFFF_FFFF), None);
++        assert_eq!(read_u32(&bars, 0x1c), 0xFE00_000C);
++        assert_eq!(read_u32(&bars, 0x20), 0xFFFF_FFFF);
++        assert_eq!(bars.write_dword(0x1c, 0xF000_0000), Some(0xF000_000C));
++        assert_eq!(bars.write_dword(0x20, 0), Some(0));
++    }
++
++    #[test]
++    fn msix_table_pba_and_config_enable_flow() {
++        let mut irq = IrqState::new(0x0080, 0x001F);
++        assert!(!irq.msi_enabled());
++        assert!(!irq.msix_enabled());
++
++        // Enable MSI-X with Function Mask set (0xC000): RO table size 0x1F must be preserved
++        let mut ctrl = 0xC000u16.to_le_bytes();
++        let (msi_chg, msix_chg) = irq.apply_config_write(0x6a, &mut ctrl);
++        assert!(!msi_chg);
++        assert!(msix_chg);
++        assert_eq!(u16::from_le_bytes(ctrl), 0xC01F);
++        assert!(irq.msix_enabled());
++        assert!(irq.msix_func_masked());
++
++        // Program MSI-X vector 0 address/data and unmask vector 0
++        irq.write_msix_table(0, &0xFEE0_0000u32.to_le_bytes());
++        irq.write_msix_table(4, &0u32.to_le_bytes());
++        irq.write_msix_table(8, &0x0000_4021u32.to_le_bytes());
++        assert!(irq.write_msix_table(12, &0u32.to_le_bytes()));
++
++        // While function-masked, incoming IRQ latches PBA bit 0
++        assert_eq!(irq.next_msi_message(), None);
++        let mut pba = [0u8; 8];
++        irq.read_msix_pba(0, &mut pba);
++        assert_eq!(u64::from_le_bytes(pba), 1);
++
++        // Clear Function Mask (write 0x80 to upper byte 0x6B)
++        let mut hi = [0x80u8];
++        let (_, msix_chg) = irq.apply_config_write(0x6b, &mut hi);
++        assert!(!msix_chg);
++        assert_eq!(hi[0], 0x80);
++        assert!(!irq.msix_func_masked());
++
++        // Deferred MSI-X message is immediately released and PBA cleared
++        assert_eq!(
++            irq.take_deferred_msix_message(),
++            Some((0xFEE0_0000, 0, 0x4021))
++        );
++        irq.read_msix_pba(0, &mut pba);
++        assert_eq!(u64::from_le_bytes(pba), 0);
++
++        // Subsequent IRQ delivers directly
++        assert_eq!(irq.next_msi_message(), Some((0xFEE0_0000, 0, 0x4021)));
++    }
++
++    #[test]
++    fn pci_config_address_decoding() {
++        let addr = decode_config_address(0x8001_0010);
++        assert!(addr.enabled);
++        assert_eq!((addr.bus, addr.dev, addr.func, addr.reg_aligned), (1, 0, 0, 0x10));
++
++        let rp = decode_config_address(0x8000_0840);
++        assert!(rp.enabled);
++        assert_eq!((rp.bus, rp.dev, rp.func, rp.reg_aligned), (0, 1, 0, 0x40));
++    }
++}
+diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
+index dc769e1..7b05021 100644
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -5845,6 +5845,34 @@ pub unsafe extern "C" fn krun_set_kernel_console(ctx_id: u32, console_id: *const
+     }
+ }
+ 
++#[allow(clippy::missing_safety_doc)]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn krun_add_vfio_mdev(ctx_id: u32, c_sysfs_path: *const c_char) -> i32 {
++    if c_sysfs_path.is_null() {
++        return -libc::EINVAL;
++    }
++    let sysfs_path = match unsafe { CStr::from_ptr(c_sysfs_path) }.to_str() {
++        Ok(s) if !s.is_empty() => s.to_string(),
++        _ => return -libc::EINVAL,
++    };
++
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    {
++        match CTX_MAP.lock().unwrap().entry(ctx_id) {
++            Entry::Occupied(mut ctx_cfg) => {
++                ctx_cfg.get_mut().vmr.vfio_mdev_paths.push(sysfs_path);
++                KRUN_SUCCESS
++            }
++            Entry::Vacant(_) => -libc::ENOENT,
++        }
++    }
++    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
++    {
++        let _ = (ctx_id, sysfs_path);
++        -libc::ENOSYS
++    }
++}
++
+ /// The errno `krun_start_enter` returns when the VM could not be built or its
+ /// checkpoint could not be restored. Every failure used to be `EINVAL`, which
+ /// told the caller nothing when the host was
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index b23bba4..70b55d1 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -234,6 +234,9 @@ pub enum StartMicrovmError {
+     RegisterRngDevice(device_manager::mmio::Error),
+     /// Cannot initialize a vhost-user device or add a device to the MMIO Bus.
+     RegisterVhostUserDevice(device_manager::mmio::Error),
++    /// Cannot initialize a VFIO-mdev PCI device or register its config/BAR regions.
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    RegisterVfioDevice(String),
+     /// Cannot initialize a MMIO Vsock Device or add a device to the MMIO Bus.
+     RegisterVsockDevice(device_manager::mmio::Error),
+     /// Cannot attest the VM in the Secure Virtualization context.
+@@ -487,6 +490,10 @@ impl Display for StartMicrovmError {
+                     "Cannot initialize a vhost-user device or add a device to the MMIO Bus. {err_msg}"
+                 )
+             }
++            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++            RegisterVfioDevice(ref err) => {
++                write!(f, "Cannot initialize VFIO-mdev PCI device: {err}")
++            }
+             RegisterVsockDevice(ref err) => {
+                 let mut err_msg = format!("{err}");
+                 err_msg = err_msg.replace('\"', "");
+@@ -1271,6 +1278,58 @@ pub fn build_microvm(
+             Some(intc.clone()),
+         )?;
+ 
++        if !vm_resources.vfio_mdev_paths.is_empty() {
++            if vm_resources.vfio_mdev_paths.len() > 1 {
++                return Err(StartMicrovmError::RegisterVfioDevice(
++                    "at most one VFIO-mdev device is currently supported".to_string(),
++                ));
++            }
++            let sysfs_path = &vm_resources.vfio_mdev_paths[0];
++            let intx_gsi = mmio_device_manager.reserve_high_irq().map_err(|e| {
++                StartMicrovmError::RegisterVfioDevice(format!("allocate INTx GSI: {e}"))
++            })?;
++            let vfio_bridge = devices::vfio_pci::VfioPciBridge::new(
++                sysfs_path,
++                &guest_memory,
++                vm.fd(),
++                intx_gsi,
++            )
++            .map_err(|e| StartMicrovmError::RegisterVfioDevice(format!("{sysfs_path}: {e}")))?;
++
++            pio_device_manager
++                .io_bus
++                .insert(
++                    vfio_bridge.config_bus_device(),
++                    devices::vfio_pci::PCI_CONFIG_IO_PORT,
++                    devices::vfio_pci::PCI_CONFIG_IO_LEN,
++                )
++                .map_err(|e| {
++                    StartMicrovmError::RegisterVfioDevice(format!(
++                        "register PCI config port 0xCF8: {e}"
++                    ))
++                })?;
++
++            for (label, (gpa, size, dev)) in [
++                ("BAR0", vfio_bridge.bar0_device()),
++                ("BAR1", vfio_bridge.bar1_device()),
++                ("BAR3", vfio_bridge.bar3_device()),
++            ] {
++                mmio_device_manager.bus.insert(dev, gpa, size).map_err(|e| {
++                    StartMicrovmError::RegisterVfioDevice(format!(
++                        "register VFIO {label} at {gpa:#x} ({size:#x}): {e}"
++                    ))
++                })?;
++            }
++
++            if !kernel_cmdline
++                .as_str()
++                .split_whitespace()
++                .any(|arg| arg == "pci=conf1")
++            {
++                kernel_cmdline.insert_kernel_arg("pci=conf1")?;
++            }
++        }
++
+         // When restoring (fork/hibernate) the guest is past boot: skip boot vCPU
+         // setup, which writes boot page tables/GDT into guest memory via
+         // `setup_sregs` and would corrupt the cloned running-state RAM. The vCPU
+diff --git a/src/vmm/src/device_manager/kvm/mmio.rs b/src/vmm/src/device_manager/kvm/mmio.rs
+index 0b57468..31ec462 100644
+--- a/src/vmm/src/device_manager/kvm/mmio.rs
++++ b/src/vmm/src/device_manager/kvm/mmio.rs
+@@ -155,6 +155,18 @@ impl MMIODeviceManager {
+         self.irq - self.gsi_offset
+     }
+ 
++    /// Reserve a GSI from the high end of the IRQ interval (e.g. for PCI INTx fallback)
++    /// so it never collides with virtio-mmio devices allocated upward from `IRQ_BASE`.
++    #[cfg(target_arch = "x86_64")]
++    pub fn reserve_high_irq(&mut self) -> Result<u32> {
++        if self.last_irq < self.irq {
++            return Err(Error::IrqsExhausted);
++        }
++        let reserved = self.last_irq;
++        self.last_irq -= 1;
++        Ok(reserved - self.gsi_offset)
++    }
++
+     /// Register a MMIO IOAPIC device.
+     #[cfg(target_arch = "x86_64")]
+     pub fn register_mmio_ioapic(
+diff --git a/src/vmm/src/resources.rs b/src/vmm/src/resources.rs
+index f354277..bfb2d9a 100644
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -244,6 +244,8 @@ pub struct VmResources {
+     pub virtio_consoles: Vec<VirtioConsoleConfigMode>,
+     /// Enable the embedded dhcp client in init.c
+     pub dhcp_client: bool,
++    /// VFIO-mdev sysfs paths (e.g. `/sys/bus/mdev/devices/<uuid>`) to attach (Linux x86_64).
++    pub vfio_mdev_paths: Vec<String>,
+ }
+ 
+ impl VmResources {
+@@ -491,6 +493,7 @@ mod tests {
+             #[cfg(target_os = "windows")]
+             disable_implicit_console: false,
+             dhcp_client: false,
++            vfio_mdev_paths: Vec::new(),
+         }
+     }
+ 

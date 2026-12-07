@@ -1,0 +1,139 @@
+diff --git a/src/agent/krun.rs b/src/agent/krun.rs
+index b9b4329..e4d5f46 100644
+--- a/src/agent/krun.rs
++++ b/src/agent/krun.rs
+@@ -197,6 +197,9 @@ pub struct KrunFunctions {
+     /// (used for fork-clone block disks). Pure filesystem op; takes no ctx.
+     pub create_disk_overlay:
+         Option<unsafe extern "C" fn(*const libc::c_char, *const libc::c_char, u32) -> i32>,
++    /// Attach a Linux VFIO-mdev mediated PCI device (e.g. a vGPU mdev) by sysfs
++    /// path. `None` on libkrun builds that predate the API.
++    pub add_vfio_mdev: Option<unsafe extern "C" fn(u32, *const libc::c_char) -> i32>,
+ }
+ 
+ impl KrunFunctions {
+@@ -216,10 +219,16 @@ impl KrunFunctions {
+         let fw_lib_path = lib_dir.join(libkrunfw_filename());
+         // libkrunfw must be loaded with RTLD_GLOBAL on Unix so libkrun can
+         // resolve it later by soname; `libloading` only exposes that via the
+-        // os-specific `Library::open`. On Windows there is no RTLD_GLOBAL
+-        // concept, so a plain `Library::new` is used.
+-        let fw_handle = load_library_global(&fw_lib_path)
+-            .map_err(|e| format!("failed to load {}: {}", fw_lib_path.display(), e))?;
++        // os-specific `Library::open`. Optional when absent (e.g. `direct-boot`
++        // with an external `--kernel` image where `libkrunfw` is never used).
++        let fw_handle = if fw_lib_path.exists() {
++            Some(
++                load_library_global(&fw_lib_path)
++                    .map_err(|e| format!("failed to load {}: {}", fw_lib_path.display(), e))?,
++            )
++        } else {
++            None
++        };
+ 
+         let lib_path = lib_dir.join(libkrun_filename());
+         // RTLD_LAZY (not RTLD_NOW) on Unix: a single libkrun built with the GPU
+@@ -302,10 +311,11 @@ impl KrunFunctions {
+         let set_snapshot_memory_fd = load_optional_sym!("krun_set_snapshot_memory_fd");
+         let set_snapshot_memory_fd2 = load_optional_sym!("krun_set_snapshot_memory_fd2");
+         let create_disk_overlay = load_optional_sym!("krun_create_disk_overlay");
++        let add_vfio_mdev = load_optional_sym!("krun_add_vfio_mdev");
+ 
+         Ok(Self {
+             _handle: handle,
+-            _fw_handle: Some(fw_handle),
++            _fw_handle: fw_handle,
+             _lib_dir: lib_dir.to_path_buf(),
+             set_log_level,
+             create_ctx,
+@@ -350,6 +360,7 @@ impl KrunFunctions {
+             set_snapshot_memory_fd,
+             set_snapshot_memory_fd2,
+             create_disk_overlay,
++            add_vfio_mdev,
+         })
+     }
+ }
+diff --git a/src/cli/direct_boot.rs b/src/cli/direct_boot.rs
+index bcb33be..224ac23 100644
+--- a/src/cli/direct_boot.rs
++++ b/src/cli/direct_boot.rs
+@@ -153,6 +153,11 @@ pub struct DirectBootCmd {
+     #[arg(long = "disk", value_name = "PATH[:ro]")]
+     pub disks: Vec<String>,
+ 
++    /// Attach a Linux VFIO-mdev mediated PCI device by sysfs path
++    /// (e.g. `/sys/bus/mdev/devices/<uuid>`). Linux x86_64 only.
++    #[arg(long = "vfio-mdev", value_name = "PATH")]
++    pub vfio_mdev: Vec<PathBuf>,
++
+     /// Number of vCPUs to allocate.
+     #[arg(long, default_value_t = 4)]
+     pub cpus: u8,
+@@ -284,6 +289,17 @@ impl DirectBootCmd {
+             parsed_disks.push((disk, fmt));
+         }
+ 
++        let mut vfio_mdev_cs: Vec<CString> = Vec::with_capacity(self.vfio_mdev.len());
++        for mdev_path in &self.vfio_mdev {
++            if !mdev_path.exists() {
++                return Err(Error::config(
++                    "attach vfio-mdev",
++                    format!("VFIO mdev sysfs path not found: {}", mdev_path.display()),
++                ));
++            }
++            vfio_mdev_cs.push(path_to_cstring(mdev_path, "vfio-mdev path")?);
++        }
++
+         let lib_dir = match self.lib_dir {
+             Some(dir) => dir,
+             None => find_lib_dir().ok_or_else(|| {
+@@ -646,6 +662,33 @@ impl DirectBootCmd {
+                 }
+             }
+ 
++            // Optional Linux x86_64 VFIO-mdev PCI device passthrough.
++            if !self.vfio_mdev.is_empty() {
++                let add_vfio_mdev = match krun.add_vfio_mdev {
++                    Some(f) => f,
++                    None => {
++                        (krun.free_ctx)(ctx);
++                        return Err(Error::agent(
++                            "attach vfio-mdev",
++                            "this libkrun build does not export krun_add_vfio_mdev",
++                        ));
++                    }
++                };
++                for (mdev_path, mdev_c) in self.vfio_mdev.iter().zip(&vfio_mdev_cs) {
++                    let rc = add_vfio_mdev(ctx, mdev_c.as_ptr());
++                    if rc < 0 {
++                        (krun.free_ctx)(ctx);
++                        return Err(Error::agent(
++                            "attach vfio-mdev",
++                            format!(
++                                "krun_add_vfio_mdev failed (rc={rc}) for {}",
++                                mdev_path.display()
++                            ),
++                        ));
++                    }
++                }
++            }
++
+             // Configure external Linux kernel, optional initramfs, and command line.
+             let rc = set_kernel(
+                 ctx,
+@@ -673,9 +716,13 @@ impl DirectBootCmd {
+ 
+             let exit_rc = (krun.start_enter)(ctx);
+             if exit_rc < 0 {
++                let detail = krun
++                    .last_error_message()
++                    .map(|m| format!(": {m}"))
++                    .unwrap_or_default();
+                 return Err(Error::agent(
+                     "direct-boot",
+-                    format!("krun_start_enter failed (rc={exit_rc})"),
++                    format!("krun_start_enter failed (rc={exit_rc}){detail}"),
+                 ));
+             }
+         }
